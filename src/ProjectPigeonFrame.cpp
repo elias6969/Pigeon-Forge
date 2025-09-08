@@ -6,12 +6,9 @@
 #include <map>
 #include <string>
 #include <vector>
-#include <wx/arrstr.h>
-#include <wx/choice.h>
 #include <wx/dirdlg.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
-#include <wx/wx.h>
 
 wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
     EVT_BUTTON(wxID_HIGHEST + 1, ProjectPigeonFrame::OnBrowse)
@@ -30,8 +27,10 @@ wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
   SetForegroundColour(fg);
 
   // Load icon + logo
-  SetIcon(wxIcon((GlobalPaths.ImagesPath / "pigeon.ico").string(), wxBITMAP_TYPE_ICO));
-  wxBitmap logoBmp((GlobalPaths.ImagesPath / "pigeon_64.png").string(), wxBITMAP_TYPE_PNG);
+  SetIcon(wxIcon((GlobalPaths.ImagesPath / "pigeon.ico").string(),
+                 wxBITMAP_TYPE_ICO));
+  wxBitmap logoBmp((GlobalPaths.ImagesPath / "pigeon_64.png").string(),
+                   wxBITMAP_TYPE_PNG);
   wxStaticBitmap *logo = new wxStaticBitmap(this, wxID_ANY, logoBmp);
 
   // Title label
@@ -51,7 +50,20 @@ wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
 
   // Template choice
   projectTypeChoice = new wxChoice(this, wxID_ANY);
-  OnLanguageChange(*(new wxCommandEvent())); // initialize
+
+  // C++ version choice
+  wxArrayString cppVersions;
+  cppVersions.Add("C++11");
+  cppVersions.Add("C++14");
+  cppVersions.Add("C++17");
+  cppVersions.Add("C++20");
+  cppVersions.Add("C++23");
+  cppVersionChoice = new wxChoice(this, wxID_ANY, wxDefaultPosition,
+                                  wxSize(100, -1), cppVersions);
+  cppVersionChoice->SetSelection(2);
+
+  cppVersionLabel = new wxStaticText(this, wxID_ANY, "C++ Version:");
+  cppVersionLabel->SetForegroundColour(fg);
 
   // Name and path controls
   projectNameCtrl = new wxTextCtrl(this, wxID_ANY, "MyProject");
@@ -70,9 +82,12 @@ wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
     form->Add(lbl, 0, wxALIGN_RIGHT | wxALIGN_CENTER_VERTICAL);
     form->Add(field, 1, wxEXPAND);
   };
+
   addRow("Language:", ProjectLanguageChoice);
   addRow("Template:", projectTypeChoice);
+  addRow("C++ Version:", cppVersionChoice);
   addRow("Project name:", projectNameCtrl);
+
   wxStaticText *locLbl = new wxStaticText(this, wxID_ANY, "Location:");
   locLbl->SetForegroundColour(fg);
   form->Add(locLbl, 0, wxALIGN_RIGHT | wxALIGN_CENTER_VERTICAL);
@@ -80,6 +95,7 @@ wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
   pathRow->Add(projectPathCtrl, 1, wxEXPAND);
   pathRow->Add(browseBtn, 0, wxLEFT, 6);
   form->Add(pathRow, 1, wxEXPAND);
+
   form->AddGrowableCol(1, 1);
 
   wxBoxSizer *vbox = new wxBoxSizer(wxVERTICAL);
@@ -91,6 +107,10 @@ wxBEGIN_EVENT_TABLE(ProjectPigeonFrame, wxFrame)
   vbox->Add(generateBtn, 0, wxALIGN_CENTER | wxBOTTOM, 18);
 
   SetSizerAndFit(vbox);
+
+  // Initialize with defaults
+  wxCommandEvent dummy;
+  OnLanguageChange(dummy);
 }
 
 void ProjectPigeonFrame::OnLanguageChange(wxCommandEvent &) {
@@ -102,12 +122,22 @@ void ProjectPigeonFrame::OnLanguageChange(wxCommandEvent &) {
     projectTypeChoice->Append("C++ / wxWidgets");
     projectTypeChoice->Append("C++ / OpenGL");
     projectTypeChoice->Append("C++ / Raylib");
+
+    cppVersionLabel->Show();
+    cppVersionChoice->Show();
   } else if (lang == "C#") {
     projectTypeChoice->Append("C# / .NET Console");
+
+    cppVersionLabel->Hide();
+    cppVersionChoice->Hide();
   } else if (lang == "Web") {
     projectTypeChoice->Append("Web / React App");
+
+    cppVersionLabel->Hide();
+    cppVersionChoice->Hide();
   }
   projectTypeChoice->SetSelection(0);
+  Layout();
 }
 
 void ProjectPigeonFrame::OnBrowse(wxCommandEvent &) {
@@ -132,9 +162,14 @@ void ProjectPigeonFrame::OnGenerate(wxCommandEvent &) {
   namespace fs = std::filesystem;
   fs::path projDir = fs::path(path.ToStdString()) / name.ToStdString();
 
-  // Choose folders based on language
+  std::map<std::string, std::string> vars = {
+      {"PROJECT_NAME", name.ToStdString()}};
+
   std::vector<std::string> folders;
   if (Language == "C++") {
+    wxString selectedVersion = cppVersionChoice->GetStringSelection();
+    wxString versionNumber = selectedVersion.Mid(3); // "C++17" → "17"
+    vars["CXX_VERSION"] = versionNumber.ToStdString();
     folders = {"src", "include", "assets", "build", ".cache"};
   } else if (Language == "Web") {
     folders = {"src", "public"};
@@ -142,13 +177,11 @@ void ProjectPigeonFrame::OnGenerate(wxCommandEvent &) {
     folders = {""};
   }
 
-  // Create project directories
   for (const auto &dir : folders) {
     if (!dir.empty())
       fs::create_directories(projDir / dir);
   }
 
-  fs::path root;
   fs::path set;
   bool fullTree = false;
 
@@ -175,11 +208,7 @@ void ProjectPigeonFrame::OnGenerate(wxCommandEvent &) {
     return;
   }
 
-  std::map<std::string, std::string> vars = {
-      {"PROJECT_NAME", name.ToStdString()}};
-
   try {
-    // Copy templates
     if (fullTree) {
       FileManager::CopyDirectory(set, projDir, vars);
     } else {
@@ -192,10 +221,10 @@ void ProjectPigeonFrame::OnGenerate(wxCommandEvent &) {
         FileManager::CopyTemplate(set / "index.html",
                                   projDir / "public" / "index.html", vars);
       } else if (Language == "C#") {
+        // handled later with dotnet new
       }
     }
 
-    // Change working directory for terminal commands
     fs::current_path(projDir);
 
     if (Language == "Web") {
@@ -203,8 +232,7 @@ void ProjectPigeonFrame::OnGenerate(wxCommandEvent &) {
       std::system("npm install");
     }
     if (Language == "C#") {
-      wxString projectName = projectNameCtrl->GetValue();
-      std::string escapedName = "\"" + std::string(projectName.mb_str()) + "\"";
+      std::string escapedName = "\"" + std::string(name.mb_str()) + "\"";
       std::string command = "dotnet new console -n " + escapedName;
       std::system(command.c_str());
     }
