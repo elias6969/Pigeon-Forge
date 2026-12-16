@@ -1,0 +1,6 @@
+{
+  "name": "Console",
+  "description": "A CMake console program with the shared core, scripts, and the usual source folders. The smallest place to start.",
+  "order": 10,
+  "folders": ["src", "include", "assets", "scripts"]
+}

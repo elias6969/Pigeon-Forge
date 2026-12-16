@@ -1,0 +1,6 @@
+{
+  "name": "OpenGL",
+  "description": "A GLFW window, a small OpenGL 3.3 loader, a shader class, and one triangle. Extend App for your scene and core/ for renderer pieces.",
+  "order": 30,
+  "folders": ["src", "include", "assets", "scripts", "shaders"]
+}

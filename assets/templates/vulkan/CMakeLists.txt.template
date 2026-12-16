@@ -1,0 +1,74 @@
+cmake_minimum_required(VERSION 3.20)
+project({{PROJECT_NAME}} LANGUAGES CXX)
+
+include("${CMAKE_SOURCE_DIR}/cmake/ProjectDefaults.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/Warnings.cmake")
+
+find_package(Vulkan REQUIRED)
+
+find_program(PIGEON_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin")
+find_program(PIGEON_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/bin")
+if(NOT PIGEON_GLSLC AND NOT PIGEON_GLSLANG)
+  message(FATAL_ERROR
+    "Vulkan shaders need glslc or glslangValidator. Install the Vulkan SDK shader tools.")
+endif()
+
+find_package(glfw3 3.3 QUIET)
+if(NOT TARGET glfw)
+  include(FetchContent)
+  set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    glfw
+    GIT_REPOSITORY https://github.com/glfw/glfw.git
+    GIT_TAG 3.4
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(glfw)
+endif()
+
+set(SHADER_OUT "${CMAKE_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${SHADER_OUT}")
+set(VERT_SPV "${SHADER_OUT}/triangle.vert.spv")
+set(FRAG_SPV "${SHADER_OUT}/triangle.frag.spv")
+set(VERT_SRC "${CMAKE_SOURCE_DIR}/shaders/triangle.vert")
+set(FRAG_SRC "${CMAKE_SOURCE_DIR}/shaders/triangle.frag")
+
+if(PIGEON_GLSLC)
+  add_custom_command(
+    OUTPUT "${VERT_SPV}"
+    COMMAND "${PIGEON_GLSLC}" "${VERT_SRC}" -o "${VERT_SPV}"
+    DEPENDS "${VERT_SRC}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${FRAG_SPV}"
+    COMMAND "${PIGEON_GLSLC}" "${FRAG_SRC}" -o "${FRAG_SPV}"
+    DEPENDS "${FRAG_SRC}"
+    VERBATIM)
+else()
+  add_custom_command(
+    OUTPUT "${VERT_SPV}"
+    COMMAND "${PIGEON_GLSLANG}" -V "${VERT_SRC}" -o "${VERT_SPV}"
+    DEPENDS "${VERT_SRC}"
+    VERBATIM)
+  add_custom_command(
+    OUTPUT "${FRAG_SPV}"
+    COMMAND "${PIGEON_GLSLANG}" -V "${FRAG_SRC}" -o "${FRAG_SPV}"
+    DEPENDS "${FRAG_SRC}"
+    VERBATIM)
+endif()
+
+file(GLOB_RECURSE PROJECT_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/*.cpp")
+
+add_executable({{PROJECT_NAME}} ${PROJECT_SOURCES})
+add_custom_target({{PROJECT_NAME}}_shaders DEPENDS "${VERT_SPV}" "${FRAG_SPV}")
+add_dependencies({{PROJECT_NAME}} {{PROJECT_NAME}}_shaders)
+
+target_include_directories({{PROJECT_NAME}} PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries({{PROJECT_NAME}} PRIVATE glfw Vulkan::Vulkan)
+
+file(TO_CMAKE_PATH "${SHADER_OUT}" SHADER_OUT_DEF)
+target_compile_definitions({{PROJECT_NAME}} PRIVATE
+  "PIGEON_SHADER_DIR=\"${SHADER_OUT_DEF}\"")
+pigeon_warnings({{PROJECT_NAME}})

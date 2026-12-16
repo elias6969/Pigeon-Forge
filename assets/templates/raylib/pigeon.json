@@ -1,0 +1,6 @@
+{
+  "name": "Raylib",
+  "description": "A Raylib window with Update and Draw split out. CMake downloads Raylib 5.5 the first time you configure, so git has to be available.",
+  "order": 60,
+  "folders": ["src", "include", "assets", "scripts"]
+}

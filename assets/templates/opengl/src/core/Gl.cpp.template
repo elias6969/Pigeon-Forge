@@ -1,0 +1,64 @@
+#include "core/Gl.h"
+
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace core {
+namespace {
+
+// glfwGetProcAddress returns an object pointer. Copying the bits into a
+// function pointer is the portable way to load GL without a pedantic cast.
+template <typename Fn>
+Fn Load(GlLoader loader, const char* name) {
+  void* symbol = loader(name);
+  Fn function = nullptr;
+  if (symbol != nullptr) {
+    std::memcpy(&function, &symbol, sizeof(function));
+  }
+  if (function == nullptr) {
+    throw std::runtime_error(std::string("OpenGL entry point not found: ") + name);
+  }
+  return function;
+}
+
+}  // namespace
+
+void LoadGl(GlLoader loader) {
+  if (loader == nullptr) {
+    throw std::runtime_error("OpenGL loader is null. A context has to be current first.");
+  }
+
+#define PIGEON_LOAD(name) name = Load<PFN_##name>(loader, #name)
+  PIGEON_LOAD(glViewport);
+  PIGEON_LOAD(glClear);
+  PIGEON_LOAD(glClearColor);
+  PIGEON_LOAD(glGenVertexArrays);
+  PIGEON_LOAD(glBindVertexArray);
+  PIGEON_LOAD(glDeleteVertexArrays);
+  PIGEON_LOAD(glGenBuffers);
+  PIGEON_LOAD(glBindBuffer);
+  PIGEON_LOAD(glDeleteBuffers);
+  PIGEON_LOAD(glBufferData);
+  PIGEON_LOAD(glVertexAttribPointer);
+  PIGEON_LOAD(glEnableVertexAttribArray);
+  PIGEON_LOAD(glDrawArrays);
+  PIGEON_LOAD(glCreateShader);
+  PIGEON_LOAD(glShaderSource);
+  PIGEON_LOAD(glCompileShader);
+  PIGEON_LOAD(glGetShaderiv);
+  PIGEON_LOAD(glGetShaderInfoLog);
+  PIGEON_LOAD(glDeleteShader);
+  PIGEON_LOAD(glCreateProgram);
+  PIGEON_LOAD(glAttachShader);
+  PIGEON_LOAD(glLinkProgram);
+  PIGEON_LOAD(glGetProgramiv);
+  PIGEON_LOAD(glGetProgramInfoLog);
+  PIGEON_LOAD(glUseProgram);
+  PIGEON_LOAD(glDeleteProgram);
+  PIGEON_LOAD(glGetUniformLocation);
+  PIGEON_LOAD(glUniform4f);
+#undef PIGEON_LOAD
+}
+
+}  // namespace core

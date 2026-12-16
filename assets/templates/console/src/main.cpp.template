@@ -1,0 +1,12 @@
+#include "core/Log.h"
+
+// {{PROJECT_NAME}} starts here.
+//
+// Put new translation units in src/ and headers in include/. The shared
+// helpers in include/core are yours to extend. scripts/ holds the build
+// commands; drop another script in that folder when a task is worth repeating.
+
+int main() {
+  core::LogInfo("{{PROJECT_NAME}}");
+  return 0;
+}

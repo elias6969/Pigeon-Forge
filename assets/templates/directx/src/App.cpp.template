@@ -1,0 +1,129 @@
+#include "App.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <stdexcept>
+
+namespace {
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (message) {
+    case WM_NCCREATE: {
+      auto* created = reinterpret_cast<CREATESTRUCTW*>(lparam);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(created->lpCreateParams));
+      return TRUE;
+    }
+    case WM_SIZE:
+      if (app != nullptr && wparam != SIZE_MINIMIZED) {
+        app->OnResize(LOWORD(lparam), HIWORD(lparam));
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wparam == VK_ESCAPE) {
+        DestroyWindow(hwnd);
+      }
+      return 0;
+    case WM_DESTROY:
+      if (app != nullptr) {
+        app->NoteClosed();
+      }
+      PostQuitMessage(0);
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+}
+
+}  // namespace
+
+App::App() {
+  SetProcessDPIAware();
+
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  const wchar_t* className = L"{{PROJECT_NAME}}Window";
+
+  WNDCLASSEXW windowClass{};
+  windowClass.cbSize = sizeof(windowClass);
+  windowClass.style = CS_HREDRAW | CS_VREDRAW;
+  windowClass.lpfnWndProc = WindowProc;
+  windowClass.hInstance = instance;
+  windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  windowClass.lpszClassName = className;
+  if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    throw std::runtime_error("RegisterClassExW failed");
+  }
+
+  // Ask for a 1280x720 client area, not a 1280x720 outer frame.
+  const DWORD style = WS_OVERLAPPEDWINDOW;
+  RECT rect{0, 0, 1280, 720};
+  AdjustWindowRect(&rect, style, FALSE);
+
+  hwnd_ = CreateWindowExW(0, className, L"{{PROJECT_NAME}}", style, CW_USEDEFAULT, CW_USEDEFAULT,
+                          rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr,
+                          instance, this);
+  if (hwnd_ == nullptr) {
+    throw std::runtime_error("CreateWindowExW failed");
+  }
+
+  RECT client{};
+  GetClientRect(static_cast<HWND>(hwnd_), &client);
+  try {
+    renderer_.Init(hwnd_, client.right - client.left, client.bottom - client.top);
+    ready_ = true;
+  } catch (...) {
+    renderer_.Shutdown();
+    DestroyWindow(static_cast<HWND>(hwnd_));
+    hwnd_ = nullptr;
+    throw;
+  }
+
+  ShowWindow(static_cast<HWND>(hwnd_), SW_SHOW);
+  UpdateWindow(static_cast<HWND>(hwnd_));
+}
+
+App::~App() {
+  renderer_.Shutdown();
+  if (hwnd_ != nullptr) {
+    DestroyWindow(static_cast<HWND>(hwnd_));
+    hwnd_ = nullptr;
+  }
+}
+
+void App::OnResize(int width, int height) {
+  if (!ready_) {
+    return;
+  }
+  renderer_.Resize(width, height);
+}
+
+void App::NoteClosed() {
+  hwnd_ = nullptr;
+}
+
+int App::Run() {
+  MSG message{};
+  for (;;) {
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      if (message.message == WM_QUIT) {
+        return static_cast<int>(message.wParam);
+      }
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+    if (!ready_ || hwnd_ == nullptr) {
+      return 0;
+    }
+    if (IsIconic(static_cast<HWND>(hwnd_))) {
+      Sleep(16);
+      continue;
+    }
+    renderer_.Draw();
+  }
+}

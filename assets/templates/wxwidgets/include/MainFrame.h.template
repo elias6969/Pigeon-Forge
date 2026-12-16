@@ -1,0 +1,15 @@
+#pragma once
+
+#include <wx/frame.h>
+
+// Top-level window for {{PROJECT_NAME}}.
+// Add child controls as members and create them in the constructor so the
+// frame owns their lifetime the way wxWidgets expects (parent pointer).
+class MainFrame : public wxFrame {
+public:
+  explicit MainFrame(const wxString& title);
+
+private:
+  void OnQuit(wxCommandEvent& event);
+  void OnAbout(wxCommandEvent& event);
+};

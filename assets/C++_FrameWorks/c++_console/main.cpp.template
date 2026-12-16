@@ -1,6 +1,0 @@
-#include <iostream>
-
-int main() {
-    std::cout << "Welcome to {{PROJECT_NAME}}!" << std::endl;
-    return 0;
-}

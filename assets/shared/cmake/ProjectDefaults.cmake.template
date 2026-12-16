@@ -1,0 +1,16 @@
+# Filled in by Pigeon Forge. {{CXX_VERSION}} is 17, 20, or 23.
+# Included by the top-level CMakeLists of every generated project.
+
+set(CMAKE_CXX_STANDARD {{CXX_VERSION}})
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Makefiles and Ninja write the executable at the top of the build tree.
+# Visual Studio and other multi-config generators append the configuration
+# name (build/Debug/Name.exe). scripts/run.sh and scripts/run.ps1 check both.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "Debug or Release" FORCE)
+endif()

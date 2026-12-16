@@ -1,0 +1,420 @@
+#include "gfx/Renderer.h"
+
+#include "core/Log.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <cstring>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+#ifndef PIGEON_SOURCE_DIR
+#define PIGEON_SOURCE_DIR "."
+#endif
+
+using Microsoft::WRL::ComPtr;
+
+namespace gfx {
+namespace {
+
+void Check(HRESULT result, const char* step) {
+  if (FAILED(result)) {
+    std::ostringstream message;
+    message << step << " failed (HRESULT 0x" << std::hex << static_cast<unsigned long>(result) << ")";
+    throw std::runtime_error(message.str());
+  }
+}
+
+std::wstring Widen(const std::string& text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+  if (size <= 0) {
+    throw std::runtime_error("Could not convert a path to UTF-16");
+  }
+  std::wstring wide(static_cast<std::size_t>(size - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), size);
+  return wide;
+}
+
+std::string Narrow(const std::wstring& text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  if (size <= 0) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(size - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), size, nullptr, nullptr);
+  return out;
+}
+
+std::string BlobText(ID3DBlob* blob) {
+  if (blob == nullptr || blob->GetBufferSize() == 0) {
+    return {};
+  }
+  const char* text = static_cast<const char*>(blob->GetBufferPointer());
+  std::size_t size = blob->GetBufferSize();
+  if (size > 0 && text[size - 1] == '\0') {
+    --size;
+  }
+  return std::string(text, size);
+}
+
+ComPtr<ID3DBlob> CompileShader(const std::wstring& path, const char* entry, const char* profile) {
+  UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#if defined(_DEBUG)
+  flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
+  ComPtr<ID3DBlob> shader;
+  ComPtr<ID3DBlob> errors;
+  const HRESULT result = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                            entry, profile, flags, 0, &shader, &errors);
+  if (FAILED(result)) {
+    throw std::runtime_error("Failed to compile " + entry + "\n" + BlobText(errors.Get()));
+  }
+  return shader;
+}
+
+D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource,
+                                 D3D12_RESOURCE_STATES before,
+                                 D3D12_RESOURCE_STATES after) {
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = resource;
+  barrier.Transition.StateBefore = before;
+  barrier.Transition.StateAfter = after;
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  return barrier;
+}
+
+struct Vertex {
+  float position[3];
+  float color[3];
+};
+
+}  // namespace
+
+struct detail::Gpu {
+  ComPtr<IDXGIFactory4> factory;
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<IDXGISwapChain3> swap;
+  ComPtr<ID3D12DescriptorHeap> rtvHeap;
+  ComPtr<ID3D12Resource> targets[2];
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Fence> fence;
+  ComPtr<ID3D12RootSignature> root;
+  ComPtr<ID3D12PipelineState> pipeline;
+  ComPtr<ID3D12Resource> vertexBuffer;
+  D3D12_VERTEX_BUFFER_VIEW vertexView{};
+  HANDLE fenceEvent = nullptr;
+  UINT64 fenceValue = 0;
+  UINT rtvStride = 0;
+  int width = 0;
+  int height = 0;
+};
+
+namespace {
+
+void Wait(detail::Gpu& gpu) {
+  if (gpu.fence == nullptr || gpu.fenceValue == 0) {
+    return;
+  }
+  if (gpu.fence->GetCompletedValue() < gpu.fenceValue) {
+    Check(gpu.fence->SetEventOnCompletion(gpu.fenceValue, gpu.fenceEvent), "SetEventOnCompletion");
+    WaitForSingleObject(gpu.fenceEvent, INFINITE);
+  }
+}
+
+void CreateTargets(detail::Gpu& gpu) {
+  D3D12_CPU_DESCRIPTOR_HANDLE handle = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+  for (UINT i = 0; i < 2; ++i) {
+    Check(gpu.swap->GetBuffer(i, IID_PPV_ARGS(&gpu.targets[i])), "GetBuffer");
+    gpu.device->CreateRenderTargetView(gpu.targets[i].Get(), nullptr, handle);
+    handle.ptr += gpu.rtvStride;
+  }
+}
+
+void CreatePipeline(detail::Gpu& gpu) {
+  const std::wstring path = Widen(std::string(PIGEON_SOURCE_DIR) + "/shaders/triangle.hlsl");
+  const ComPtr<ID3DBlob> vertexShader = CompileShader(path, "VSMain", "vs_5_0");
+  const ComPtr<ID3DBlob> pixelShader = CompileShader(path, "PSMain", "ps_5_0");
+
+  // No root parameters yet. The flag is what lets the input layout through.
+  D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+  rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+  ComPtr<ID3DBlob> serialized;
+  ComPtr<ID3DBlob> errors;
+  const HRESULT serializedResult =
+      D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
+  if (FAILED(serializedResult)) {
+    throw std::runtime_error("D3D12SerializeRootSignature failed\n" + BlobText(errors.Get()));
+  }
+  Check(gpu.device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                       IID_PPV_ARGS(&gpu.root)),
+        "CreateRootSignature");
+
+  D3D12_INPUT_ELEMENT_DESC layout[] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+  };
+
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+  pso.pRootSignature = gpu.root.Get();
+  pso.VS = {vertexShader->GetBufferPointer(), vertexShader->GetBufferSize()};
+  pso.PS = {pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
+  pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pso.SampleMask = 0xffffffffu;
+  pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pso.RasterizerState.DepthClipEnable = TRUE;
+  pso.DepthStencilState.DepthEnable = FALSE;
+  pso.InputLayout = {layout, 2};
+  pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pso.NumRenderTargets = 1;
+  pso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  pso.SampleDesc.Count = 1;
+  Check(gpu.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&gpu.pipeline)),
+        "CreateGraphicsPipelineState");
+}
+
+void CreateVertexBuffer(detail::Gpu& gpu) {
+  const Vertex vertices[] = {
+      {{0.0f, 0.55f, 0.0f}, {0.95f, 0.35f, 0.30f}},
+      {{0.55f, -0.45f, 0.0f}, {0.35f, 0.85f, 0.45f}},
+      {{-0.55f, -0.45f, 0.0f}, {0.30f, 0.55f, 0.95f}},
+  };
+
+  // An upload heap is enough for a static triangle. A larger mesh would copy
+  // into a default-heap buffer through a command list instead.
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = sizeof(vertices);
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  Check(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                            IID_PPV_ARGS(&gpu.vertexBuffer)),
+        "CreateCommittedResource");
+
+  void* mapped = nullptr;
+  Check(gpu.vertexBuffer->Map(0, nullptr, &mapped), "Map vertex buffer");
+  std::memcpy(mapped, vertices, sizeof(vertices));
+  gpu.vertexBuffer->Unmap(0, nullptr);
+
+  gpu.vertexView.BufferLocation = gpu.vertexBuffer->GetGPUVirtualAddress();
+  gpu.vertexView.SizeInBytes = sizeof(vertices);
+  gpu.vertexView.StrideInBytes = sizeof(Vertex);
+}
+
+}  // namespace
+
+Renderer::Renderer() = default;
+
+Renderer::~Renderer() {
+  Shutdown();
+}
+
+void Renderer::Init(void* hwnd, int width, int height) {
+  if (hwnd == nullptr || width <= 0 || height <= 0) {
+    throw std::runtime_error("DirectX Init needs a window and a non-zero size");
+  }
+
+  gpu_ = std::make_unique<detail::Gpu>();
+  detail::Gpu& gpu = *gpu_;
+  gpu.width = width;
+  gpu.height = height;
+
+  UINT factoryFlags = 0;
+#if defined(_DEBUG)
+  ComPtr<ID3D12Debug> debug;
+  if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+    debug->EnableDebugLayer();
+    factoryFlags |= DXGI_CREATE_FACTORY_DEBUG;
+  } else {
+    core::LogWarn("DirectX debug layer is not installed; continuing without it");
+  }
+#endif
+
+  Check(CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(&gpu.factory)), "CreateDXGIFactory2");
+
+  ComPtr<IDXGIAdapter1> chosen;
+  for (UINT index = 0;; ++index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (gpu.factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+      break;
+    }
+    DXGI_ADAPTER_DESC1 desc{};
+    adapter->GetDesc1(&desc);
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+      continue;
+    }
+    if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&gpu.device)))) {
+      chosen = adapter;
+      break;
+    }
+  }
+  if (gpu.device == nullptr) {
+    ComPtr<IDXGIAdapter1> warp;
+    Check(gpu.factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "EnumWarpAdapter");
+    Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&gpu.device)),
+          "D3D12CreateDevice (WARP)");
+    chosen = warp;
+    core::LogWarn("No hardware DirectX 12 adapter; using WARP");
+  } else {
+    DXGI_ADAPTER_DESC1 desc{};
+    chosen->GetDesc1(&desc);
+    core::LogInfo(std::string("DirectX 12 device: ") + Narrow(desc.Description));
+  }
+
+  D3D12_COMMAND_QUEUE_DESC queueDesc{};
+  queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  Check(gpu.device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&gpu.queue)), "CreateCommandQueue");
+
+  DXGI_SWAP_CHAIN_DESC1 swapDesc{};
+  swapDesc.Width = static_cast<UINT>(width);
+  swapDesc.Height = static_cast<UINT>(height);
+  swapDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  swapDesc.SampleDesc.Count = 1;
+  swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  swapDesc.BufferCount = 2;
+  swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  swapDesc.Scaling = DXGI_SCALING_STRETCH;
+
+  ComPtr<IDXGISwapChain1> swap1;
+  Check(gpu.factory->CreateSwapChainForHwnd(gpu.queue.Get(), static_cast<HWND>(hwnd), &swapDesc,
+                                            nullptr, nullptr, &swap1),
+        "CreateSwapChainForHwnd");
+  Check(gpu.factory->MakeWindowAssociation(static_cast<HWND>(hwnd), DXGI_MWA_NO_ALT_ENTER),
+        "MakeWindowAssociation");
+  Check(swap1.As(&gpu.swap), "IDXGISwapChain3");
+
+  D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+  heapDesc.NumDescriptors = 2;
+  heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+  Check(gpu.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&gpu.rtvHeap)),
+        "CreateDescriptorHeap");
+  gpu.rtvStride = gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  CreateTargets(gpu);
+
+  Check(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gpu.allocator)),
+        "CreateCommandAllocator");
+  Check(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gpu.allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&gpu.list)),
+        "CreateCommandList");
+  // The list is born recording. Close it so Draw() can Reset it like every later frame.
+  Check(gpu.list->Close(), "Close command list");
+
+  Check(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gpu.fence)), "CreateFence");
+  gpu.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (gpu.fenceEvent == nullptr) {
+    throw std::runtime_error("CreateEventW failed");
+  }
+
+  CreatePipeline(gpu);
+  CreateVertexBuffer(gpu);
+}
+
+void Renderer::Resize(int width, int height) {
+  if (gpu_ == nullptr || gpu_->swap == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  if (width == gpu_->width && height == gpu_->height) {
+    return;
+  }
+  Wait(*gpu_);
+  for (auto& target : gpu_->targets) {
+    target.Reset();
+  }
+  Check(gpu_->swap->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height),
+                                 DXGI_FORMAT_UNKNOWN, 0),
+        "ResizeBuffers");
+  gpu_->width = width;
+  gpu_->height = height;
+  CreateTargets(*gpu_);
+}
+
+void Renderer::Draw() {
+  if (gpu_ == nullptr || gpu_->list == nullptr) {
+    return;
+  }
+  detail::Gpu& gpu = *gpu_;
+  Wait(gpu);
+
+  Check(gpu.allocator->Reset(), "Command allocator Reset");
+  Check(gpu.list->Reset(gpu.allocator.Get(), gpu.pipeline.Get()), "Command list Reset");
+
+  const UINT frame = gpu.swap->GetCurrentBackBufferIndex();
+  auto toRender = Transition(gpu.targets[frame].Get(), D3D12_RESOURCE_STATE_PRESENT,
+                             D3D12_RESOURCE_STATE_RENDER_TARGET);
+  gpu.list->ResourceBarrier(1, &toRender);
+
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+  rtv.ptr += static_cast<SIZE_T>(frame) * gpu.rtvStride;
+
+  const float clear[] = {0.12f, 0.125f, 0.133f, 1.0f};
+  gpu.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  gpu.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+
+  D3D12_VIEWPORT viewport{};
+  viewport.Width = static_cast<float>(gpu.width);
+  viewport.Height = static_cast<float>(gpu.height);
+  viewport.MaxDepth = 1.0f;
+  D3D12_RECT scissor{0, 0, gpu.width, gpu.height};
+  gpu.list->RSSetViewports(1, &viewport);
+  gpu.list->RSSetScissorRects(1, &scissor);
+  gpu.list->SetGraphicsRootSignature(gpu.root.Get());
+  gpu.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  gpu.list->IASetVertexBuffers(0, 1, &gpu.vertexView);
+  gpu.list->DrawInstanced(3, 1, 0, 0);
+
+  auto toPresent = Transition(gpu.targets[frame].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                              D3D12_RESOURCE_STATE_PRESENT);
+  gpu.list->ResourceBarrier(1, &toPresent);
+  Check(gpu.list->Close(), "Close command list");
+
+  ID3D12CommandList* lists[] = {gpu.list.Get()};
+  gpu.queue->ExecuteCommandLists(1, lists);
+
+  const HRESULT presented = gpu.swap->Present(1, 0);
+  if (FAILED(presented)) {
+    Check(presented, "Present");
+  }
+
+  Check(gpu.queue->Signal(gpu.fence.Get(), ++gpu.fenceValue), "Signal fence");
+}
+
+void Renderer::Shutdown() {
+  if (gpu_ == nullptr) {
+    return;
+  }
+  Wait(*gpu_);
+  if (gpu_->fenceEvent != nullptr) {
+    CloseHandle(gpu_->fenceEvent);
+    gpu_->fenceEvent = nullptr;
+  }
+  gpu_.reset();
+}
+
+}  // namespace gfx

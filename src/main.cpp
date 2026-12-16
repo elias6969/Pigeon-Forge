@@ -1,16 +1,21 @@
-#include <wx/wx.h>
-#include "ProjectPigeonFrame.h"
+#include "ui/ProjectPigeonFrame.h"
 
-class MyApp : public wxApp {
+#include <wx/wx.h>
+
+class PigeonApp : public wxApp {
 public:
-    virtual bool OnInit() override;
+  bool OnInit() override;
 };
 
-wxIMPLEMENT_APP(MyApp);
+wxIMPLEMENT_APP(PigeonApp);
 
-bool MyApp::OnInit() {
-    // Create and show the window
-    ProjectPigeonFrame* frame = new ProjectPigeonFrame("Pigeon Forge");
+bool PigeonApp::OnInit() {
+  try {
+    auto* frame = new ProjectPigeonFrame();
     frame->Show(true);
-    return true; 
+    return true;
+  } catch (const std::exception& ex) {
+    wxMessageBox(wxString::FromUTF8(ex.what()), "Pigeon Forge", wxOK | wxICON_ERROR);
+    return false;
+  }
 }

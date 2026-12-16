@@ -1,0 +1,81 @@
+#include "App.h"
+
+#include <cmath>
+#include <string>
+
+#ifndef PIGEON_SOURCE_DIR
+#define PIGEON_SOURCE_DIR "."
+#endif
+
+namespace {
+
+struct Vertex {
+  float x;
+  float y;
+  float r;
+  float g;
+  float b;
+};
+
+// Interleaved position (vec2) and color (vec3). The strides in OnInit have
+// to match this layout.
+const Vertex kTriangle[] = {
+    {0.0f, 0.55f, 0.95f, 0.35f, 0.30f},
+    {0.55f, -0.45f, 0.35f, 0.85f, 0.45f},
+    {-0.55f, -0.45f, 0.30f, 0.55f, 0.95f},
+};
+
+}  // namespace
+
+App::App() : core::Application("{{PROJECT_NAME}}", 1280, 720) {}
+
+bool App::OnInit() {
+  const std::string root = PIGEON_SOURCE_DIR;
+  shader_ = std::make_unique<core::Shader>(root + "/shaders/basic.vert",
+                                           root + "/shaders/basic.frag");
+
+  glGenVertexArrays(1, &vao_);
+  glGenBuffers(1, &vbo_);
+  glBindVertexArray(vao_);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(kTriangle), kTriangle, GL_STATIC_DRAW);
+
+  const GLsizei stride = sizeof(Vertex);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, nullptr);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                        reinterpret_cast<void*>(sizeof(float) * 2));
+  glEnableVertexAttribArray(1);
+
+  glBindVertexArray(0);
+  return true;
+}
+
+void App::OnUpdate(float dt) {
+  time_ += dt;
+}
+
+void App::OnRender() {
+  glClearColor(0.12f, 0.125f, 0.133f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+
+  shader_->Bind();
+  // A slow pulse so the uniform path is visibly doing something.
+  const float pulse = 0.75f + 0.25f * std::sin(time_);
+  shader_->SetVec4("tint", pulse, pulse, pulse, 1.0f);
+
+  glBindVertexArray(vao_);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void App::OnShutdown() {
+  if (vbo_ != 0) {
+    glDeleteBuffers(1, &vbo_);
+    vbo_ = 0;
+  }
+  if (vao_ != 0) {
+    glDeleteVertexArrays(1, &vao_);
+    vao_ = 0;
+  }
+  shader_.reset();
+}

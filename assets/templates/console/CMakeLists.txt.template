@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.20)
+project({{PROJECT_NAME}} LANGUAGES CXX)
+
+include("${CMAKE_SOURCE_DIR}/cmake/ProjectDefaults.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/Warnings.cmake")
+
+# Every .cpp under src/ is part of the program, including ones you add later.
+file(GLOB_RECURSE PROJECT_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/*.cpp")
+
+add_executable({{PROJECT_NAME}} ${PROJECT_SOURCES})
+target_include_directories({{PROJECT_NAME}} PRIVATE "${CMAKE_SOURCE_DIR}/include")
+pigeon_warnings({{PROJECT_NAME}})

@@ -1,0 +1,81 @@
+#include "core/Shader.h"
+
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+namespace core {
+namespace {
+
+std::string ReadText(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error("Cannot read shader " + path);
+  }
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  return buffer.str();
+}
+
+GLuint Compile(GLenum type, const std::string& source, const std::string& path) {
+  const char* text = source.c_str();
+  const GLuint shader = glCreateShader(type);
+  glShaderSource(shader, 1, &text, nullptr);
+  glCompileShader(shader);
+
+  GLint ok = 0;
+  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[1024] = {};
+    glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+    glDeleteShader(shader);
+    throw std::runtime_error("Failed to compile " + path + "\n" + log);
+  }
+  return shader;
+}
+
+}  // namespace
+
+Shader::Shader(const std::string& vertexPath, const std::string& fragmentPath) {
+  const GLuint vertex = Compile(GL_VERTEX_SHADER, ReadText(vertexPath), vertexPath);
+  GLuint fragment = 0;
+  try {
+    fragment = Compile(GL_FRAGMENT_SHADER, ReadText(fragmentPath), fragmentPath);
+  } catch (...) {
+    glDeleteShader(vertex);
+    throw;
+  }
+
+  program_ = glCreateProgram();
+  glAttachShader(program_, vertex);
+  glAttachShader(program_, fragment);
+  glLinkProgram(program_);
+  glDeleteShader(vertex);
+  glDeleteShader(fragment);
+
+  GLint ok = 0;
+  glGetProgramiv(program_, GL_LINK_STATUS, &ok);
+  if (!ok) {
+    char log[1024] = {};
+    glGetProgramInfoLog(program_, sizeof(log), nullptr, log);
+    glDeleteProgram(program_);
+    program_ = 0;
+    throw std::runtime_error(std::string("Failed to link shaders\n") + log);
+  }
+}
+
+Shader::~Shader() {
+  if (program_ != 0) {
+    glDeleteProgram(program_);
+  }
+}
+
+void Shader::Bind() const {
+  glUseProgram(program_);
+}
+
+void Shader::SetVec4(const char* name, float x, float y, float z, float w) const {
+  glUniform4f(glGetUniformLocation(program_, name), x, y, z, w);
+}
+
+}  // namespace core

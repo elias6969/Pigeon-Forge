@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.20)
+project({{PROJECT_NAME}} LANGUAGES CXX)
+
+if(NOT WIN32)
+  message(FATAL_ERROR
+    "The DirectX 12 template only builds on Windows. It needs the Windows SDK (d3d12, dxgi, d3dcompiler).")
+endif()
+
+include("${CMAKE_SOURCE_DIR}/cmake/ProjectDefaults.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/Warnings.cmake")
+
+file(GLOB_RECURSE PROJECT_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/*.cpp")
+
+# Console subsystem on purpose: main() stays the entry point, so
+# scripts/run.ps1 can launch the exe and the log stays visible.
+add_executable({{PROJECT_NAME}} ${PROJECT_SOURCES})
+target_include_directories({{PROJECT_NAME}} PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries({{PROJECT_NAME}} PRIVATE d3d12 dxgi d3dcompiler)
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}" PIGEON_SOURCE_DEF)
+target_compile_definitions({{PROJECT_NAME}} PRIVATE
+  UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
+  "PIGEON_SOURCE_DIR=\"${PIGEON_SOURCE_DEF}\"")
+pigeon_warnings({{PROJECT_NAME}})

@@ -1,0 +1,6 @@
+{
+  "name": "DirectX 12",
+  "description": "A Win32 window, a DirectX 12 device and swapchain, and a colored triangle. Windows and the Windows SDK only. Extend src/gfx/Renderer.cpp.",
+  "order": 50,
+  "folders": ["src", "include", "assets", "scripts", "shaders"]
+}

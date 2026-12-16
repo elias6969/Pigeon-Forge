@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run the built {{PROJECT_NAME}} executable.
+# Looks in the single-config path and in Debug/Release folders.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+name="{{PROJECT_NAME}}"
+candidates=(
+  "$root/build/$name"
+  "$root/build/$name.exe"
+  "$root/build/Debug/$name"
+  "$root/build/Debug/$name.exe"
+  "$root/build/Release/$name"
+  "$root/build/Release/$name.exe"
+)
+for bin in "${candidates[@]}"; do
+  if [[ -f "$bin" ]]; then
+    exec "$bin" "$@"
+  fi
+done
+echo "Could not find the $name executable. Run scripts/build.sh first." >&2
+exit 1

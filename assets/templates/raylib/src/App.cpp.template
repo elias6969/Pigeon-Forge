@@ -1,0 +1,53 @@
+#include "App.h"
+
+#include "core/Clock.h"
+#include "core/Log.h"
+
+#include "raylib.h"
+
+#include <cmath>
+
+int App::Run() {
+  core::LogInfo("{{PROJECT_NAME}}");
+  InitWindow(1280, 720, "{{PROJECT_NAME}}");
+  SetTargetFPS(60);
+
+  if (!OnStart()) {
+    CloseWindow();
+    return 1;
+  }
+
+  core::Clock clock;
+  while (!WindowShouldClose()) {
+    const float dt = clock.Tick();
+    OnUpdate(dt);
+    BeginDrawing();
+    OnDraw();
+    EndDrawing();
+  }
+
+  OnShutdown();
+  CloseWindow();
+  return 0;
+}
+
+bool App::OnStart() {
+  return true;
+}
+
+void App::OnUpdate(float dt) {
+  time_ += dt;
+}
+
+void App::OnDraw() {
+  ClearBackground(Color{30, 32, 34, 255});
+  DrawText("{{PROJECT_NAME}}", 48, 48, 40, RAYWHITE);
+  DrawText("Game code lives in src/App.cpp", 48, 108, 22, Color{180, 184, 188, 255});
+
+  // `time_` comes from the frame clock, so this motion stays smooth if the
+  // frame rate changes.
+  const int x = 120 + static_cast<int>(std::sin(time_) * 80.0f);
+  DrawCircle(x, 240, 28.0f, Color{88, 140, 235, 255});
+}
+
+void App::OnShutdown() {}

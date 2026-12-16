@@ -1,97 +1,70 @@
-# 🐦 PigeonForge
+# Pigeon Forge
 
-**PigeonForge** is a dark-themed, GUI-powered project scaffolder for C++ developers.  
-With a click, it generates fully structured starter projects for:
+Pigeon Forge generates C++ projects. Pick a starter, name it, and it writes a CMake tree with a small shared core and build scripts. The starters are Console, wxWidgets, OpenGL, Vulkan, DirectX 12, and Raylib.
 
-- 🧱 C++ Console apps  
-- 🖼️ wxWidgets GUI applications  
-- 🔺 OpenGL graphics projects  
+C# and web starters are not part of this tool.
 
-Ideal for quickly setting up new projects with CMake and common directory layouts.
+## Build the tool
 
----
-
-## ✨ Features
-
-- ⚡ Instant project generation
-- 📁 Automatically creates source, include, assets, and build folders
-- 📜 Replaces placeholders like `{{PROJECT_NAME}}` in template files
-- 📂 Full OpenGL project tree cloning with custom variables
-- 🖥️ Built using **wxWidgets** for native look & feel
-- 🎨 Clean dark mode with pigeon mascot branding
-
----
-
-## 📦 Project Structure
-
-Your generated project will look like this: 
-MyProject/ ├── src/ # Source files ├── include/ # Header files ├── assets/ # Placeholder for assets (images, sounds, etc.) ├── build/ # Out-of-source build dir ├── .cache/ # Internal cache if needed ├── CMakeLists.txt # Auto-generated or copied from template └── main.cpp # Based on the selected project type
-
----
-
-## 🧠 How it works
-
-1. Select a project type from the dropdown.
-2. Name your project.
-3. Choose a directory to generate it in.
-4. Hit **Generate** — the wizard copies and processes template files from:
-
-~/Documents/Pigeon-App/assets/ ├── c++_console/ ├── wxwidgets/ └── OpenGL/
-
-5. For C++ Console and wxWidgets:
-   - Only specific template files (`main.cpp.template`, `CMakeLists.txt.template`, etc.) are copied.
-6. For OpenGL:
-   - The entire directory is cloned and placeholders are replaced recursively.
-
----
-
-## 🧪 Running
-
-Build with `make` or CMake, then run:
+CMake 3.16 or newer, and a C++20 compiler. The window also needs wxWidgets. Without wxWidgets, CMake still builds the command-line tool.
 
 ```bash
-./ProjectMaker
+cmake -S . -B build
+cmake --build build
 ```
-Or install system-wide with a .desktop entry for Rofi/dmenu/i3 launching.
 
-📍 Default Template Location
-Put your project templates here:
+- `build/ProjectMaker` is the window (only when wxWidgets was found).
+- `build/pigeon-gen` creates projects from the terminal.
 
 ```bash
-~/Documents/Pigeon-App/assets/
+./build/pigeon-gen list
+./build/pigeon-gen generate console MyProject ~/code --std 20
 ```
-Each folder under assets/ is a different project type. Templates use {{PROJECT_NAME}} placeholders that will be replaced during generation.
 
-## 💻 Dependencies
-C++17
+If the executable cannot see `assets/`, set `PIGEON_ASSETS` to that folder.
 
-wxWidgets 3.2+
+## What a generated project looks like
 
-Linux desktop (tested on i3 / EndeavourOS)
+```
+MyProject/
+  CMakeLists.txt
+  cmake/            C++ standard and warnings
+  include/core/     Log and Clock, copied into every project
+  src/              Your program
+  assets/           Data files
+  scripts/          configure, build, run, clean (sh and ps1)
+  shaders/          Graphics starters only
+```
 
-Rofi/dmenu (optional, for launcher integration)
+```bash
+./scripts/configure.sh
+./scripts/build.sh
+./scripts/run.sh
+```
 
-## 🐦 Theming
-Dark grey background
+On Windows, use the `.ps1` scripts.
 
-Light text
+`include/core` is the base. Graphics starters add a window loop and a renderer on top of it (`src/App.cpp`, and `src/gfx` for Vulkan and DirectX). New `.cpp` files under `src/` are picked up by CMake.
 
-Pigeon-blue accent (#588ceb)
+## Add a starter or a script
 
-Mascot icon (pigeon_64.png) and app icon (pigeon.ico) loaded from runtime folder
+Templates live in `assets/templates`. Each folder with a `pigeon.json` shows up in the window and in `pigeon-gen list`.
 
-## ⚙️ Want to Add Your Own Templates?
-Create a new folder under assets/
+```bash
+./scripts/new-template.sh my_engine "My Engine"
+```
 
-Add:
+Shared files that every project receives live in `assets/shared`. Put a script there to add it to all starters, or put it in one template's `scripts/` folder to add it to that starter only. `assets/templates/README.md` describes the manifest and the `{{PROJECT_NAME}}` / `{{CXX_VERSION}}` placeholders.
 
-main.cpp.template
+## Starters
 
-CMakeLists.txt.template
+| Template | Needs |
+| --- | --- |
+| Console | A C++ compiler and CMake |
+| wxWidgets | wxWidgets 3 |
+| OpenGL | OpenGL 3.3. GLFW is downloaded if it is not installed |
+| Vulkan | Vulkan loader, headers, and `glslc` or `glslangValidator` |
+| DirectX 12 | Windows and the Windows SDK |
+| Raylib | git, once, so CMake can download Raylib 5.5 |
 
-(Optional) extra .h.template or .cpp.template files
-
-Use {{PROJECT_NAME}} anywhere you want the user’s project name inserted.
-
-## 🤍 Created with love and pigeons 
-Please donate to https://www.pigeonrescue.org/ 
+Generated projects ask for C++17 or newer. The window offers C++17, C++20, and C++23.

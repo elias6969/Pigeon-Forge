@@ -1,0 +1,16 @@
+#include "MainFrame.h"
+
+#include <wx/wx.h>
+
+class App : public wxApp {
+public:
+  bool OnInit() override;
+};
+
+wxIMPLEMENT_APP(App);
+
+bool App::OnInit() {
+  auto* frame = new MainFrame("{{PROJECT_NAME}}");
+  frame->Show(true);
+  return true;
+}

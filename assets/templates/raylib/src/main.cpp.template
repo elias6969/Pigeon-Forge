@@ -1,0 +1,14 @@
+#include "App.h"
+
+#include "core/Log.h"
+
+#include <exception>
+
+int main() {
+  try {
+    return App().Run();
+  } catch (const std::exception& ex) {
+    core::LogError(ex.what());
+    return 1;
+  }
+}

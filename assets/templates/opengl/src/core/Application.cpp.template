@@ -1,0 +1,102 @@
+#include "core/Application.h"
+
+#include "core/Clock.h"
+#include "core/Gl.h"
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
+#include <cstring>
+#include <stdexcept>
+
+namespace core {
+namespace {
+
+void OnKey(GLFWwindow* window, int key, int, int action, int) {
+  if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+    glfwSetWindowShouldClose(window, GLFW_TRUE);
+  }
+}
+
+}  // namespace
+
+Application::Application(std::string title, int width, int height) {
+  if (glfwInit() != GLFW_TRUE) {
+    throw std::runtime_error("glfwInit failed");
+  }
+  glfwReady_ = true;
+
+  try {
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#if defined(__APPLE__)
+    // macOS will not create a 3.3 core context without this hint.
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+#endif
+
+    window_ = glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr);
+    if (window_ == nullptr) {
+      throw std::runtime_error("Could not create an OpenGL 3.3 window");
+    }
+
+    glfwMakeContextCurrent(window_);
+    glfwSwapInterval(1);
+    glfwSetKeyCallback(window_, OnKey);
+    // glfwGetProcAddress is a function; LoadGl wants an object-pointer loader.
+    // The two have the same calling convention. The copy keeps -Wpedantic quiet.
+    GlLoader loader = nullptr;
+    auto* raw = glfwGetProcAddress;
+    std::memcpy(&loader, &raw, sizeof(loader));
+    LoadGl(loader);
+  } catch (...) {
+    if (window_ != nullptr) {
+      glfwDestroyWindow(window_);
+      window_ = nullptr;
+    }
+    glfwTerminate();
+    glfwReady_ = false;
+    throw;
+  }
+}
+
+Application::~Application() {
+  if (window_ != nullptr) {
+    glfwDestroyWindow(window_);
+  }
+  if (glfwReady_) {
+    glfwTerminate();
+  }
+}
+
+int Application::Run() {
+  if (!OnInit()) {
+    return 1;
+  }
+
+  Clock clock;
+  try {
+    while (glfwWindowShouldClose(window_) != GLFW_TRUE) {
+      const float dt = clock.Tick();
+      OnUpdate(dt);
+
+      int width = 0;
+      int height = 0;
+      glfwGetFramebufferSize(window_, &width, &height);
+      if (width > 0 && height > 0) {
+        glViewport(0, 0, width, height);
+        OnRender();
+        glfwSwapBuffers(window_);
+      }
+      glfwPollEvents();
+    }
+  } catch (...) {
+    OnShutdown();
+    throw;
+  }
+
+  OnShutdown();
+  return 0;
+}
+
+}  // namespace core

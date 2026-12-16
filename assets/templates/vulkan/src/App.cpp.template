@@ -1,0 +1,82 @@
+#include "App.h"
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
+#include <stdexcept>
+
+namespace {
+
+void OnFramebufferSize(GLFWwindow* window, int, int) {
+  auto* renderer = static_cast<gfx::Renderer*>(glfwGetWindowUserPointer(window));
+  if (renderer != nullptr) {
+    renderer->NotifyResized();
+  }
+}
+
+void OnKey(GLFWwindow* window, int key, int, int action, int) {
+  if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+    glfwSetWindowShouldClose(window, GLFW_TRUE);
+  }
+}
+
+}  // namespace
+
+App::App() {
+  if (glfwInit() != GLFW_TRUE) {
+    throw std::runtime_error("glfwInit failed");
+  }
+  glfwReady_ = true;
+
+  // Vulkan draws the window. GLFW must not also create an OpenGL context.
+  glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+  window_ = glfwCreateWindow(1280, 720, "{{PROJECT_NAME}}", nullptr, nullptr);
+  if (window_ == nullptr) {
+    glfwTerminate();
+    glfwReady_ = false;
+    throw std::runtime_error("Could not create a window");
+  }
+
+  try {
+    renderer_.Init(window_);
+  } catch (...) {
+    renderer_.Shutdown();
+    glfwDestroyWindow(window_);
+    window_ = nullptr;
+    glfwTerminate();
+    glfwReady_ = false;
+    throw;
+  }
+
+  glfwSetWindowUserPointer(window_, &renderer_);
+  glfwSetFramebufferSizeCallback(window_, OnFramebufferSize);
+  glfwSetKeyCallback(window_, OnKey);
+}
+
+App::~App() {
+  // The surface was created from this window, so the renderer has to release
+  // it before the window itself is destroyed.
+  renderer_.Shutdown();
+  if (window_ != nullptr) {
+    glfwDestroyWindow(window_);
+  }
+  if (glfwReady_) {
+    glfwTerminate();
+  }
+}
+
+int App::Run() {
+  while (glfwWindowShouldClose(window_) != GLFW_TRUE) {
+    glfwPollEvents();
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window_, &width, &height);
+    if (width == 0 || height == 0) {
+      // Minimized. Acquiring a swapchain image would fail, so wait it out.
+      glfwWaitEvents();
+      continue;
+    }
+    renderer_.Draw();
+  }
+  return 0;
+}

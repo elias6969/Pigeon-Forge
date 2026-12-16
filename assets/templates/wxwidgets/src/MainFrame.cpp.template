@@ -1,0 +1,47 @@
+#include "MainFrame.h"
+
+#include "core/Log.h"
+
+#include <wx/menu.h>
+#include <wx/msgdlg.h>
+#include <wx/sizer.h>
+#include <wx/stattext.h>
+#include <wx/statusbr.h>
+
+MainFrame::MainFrame(const wxString& title)
+    : wxFrame(nullptr, wxID_ANY, title, wxDefaultPosition, wxSize(960, 600)) {
+  SetMinSize(wxSize(640, 400));
+
+  auto* file = new wxMenu();
+  file->Append(wxID_EXIT, "&Quit\tCtrl-Q");
+
+  auto* help = new wxMenu();
+  help->Append(wxID_ABOUT, "&About");
+
+  auto* bar = new wxMenuBar();
+  bar->Append(file, "&File");
+  bar->Append(help, "&Help");
+  SetMenuBar(bar);
+  CreateStatusBar();
+  SetStatusText("Ready");
+
+  auto* label = new wxStaticText(this, wxID_ANY,
+                                 "{{PROJECT_NAME}}\n\nAdd widgets in src/MainFrame.cpp.");
+  auto* sizer = new wxBoxSizer(wxVERTICAL);
+  sizer->Add(label, 1, wxALL | wxALIGN_CENTER, 24);
+  SetSizer(sizer);
+
+  Bind(wxEVT_MENU, &MainFrame::OnQuit, this, wxID_EXIT);
+  Bind(wxEVT_MENU, &MainFrame::OnAbout, this, wxID_ABOUT);
+
+  core::LogInfo("{{PROJECT_NAME}} window created");
+}
+
+void MainFrame::OnQuit(wxCommandEvent&) {
+  Close(true);
+}
+
+void MainFrame::OnAbout(wxCommandEvent&) {
+  wxMessageBox("{{PROJECT_NAME}}\nBuilt with wxWidgets.", "{{PROJECT_NAME}}",
+               wxOK | wxICON_INFORMATION, this);
+}

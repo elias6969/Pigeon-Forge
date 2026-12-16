@@ -1,0 +1,884 @@
+#include "gfx/Renderer.h"
+
+#include "core/Log.h"
+
+#define GLFW_INCLUDE_VULKAN
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef PIGEON_SHADER_DIR
+#define PIGEON_SHADER_DIR "shaders"
+#endif
+
+namespace gfx {
+namespace {
+
+constexpr int kFramesInFlight = 2;
+
+struct QueueFamilies {
+  uint32_t graphics = 0;
+  uint32_t present = 0;
+};
+
+void Check(VkResult result, const char* step) {
+  if (result != VK_SUCCESS) {
+    throw std::runtime_error(std::string(step) + " failed (VkResult " +
+                             std::to_string(static_cast<int>(result)) + ")");
+  }
+}
+
+bool HasExtension(const std::vector<VkExtensionProperties>& list, const char* name) {
+  for (const auto& ext : list) {
+    if (std::strcmp(ext.extensionName, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<uint32_t> ReadSpirv(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error(
+        "Could not open " + path.string() +
+        ". Configure and build once so shaders are compiled to SPIR-V.");
+  }
+  in.seekg(0, std::ios::end);
+  const std::streamoff bytes = in.tellg();
+  if (bytes <= 0 || (bytes % 4) != 0) {
+    throw std::runtime_error("Shader is empty or not 4-byte aligned: " + path.string());
+  }
+  in.seekg(0, std::ios::beg);
+  std::vector<uint32_t> words(static_cast<std::size_t>(bytes) / sizeof(uint32_t));
+  in.read(reinterpret_cast<char*>(words.data()), bytes);
+  if (!in) {
+    throw std::runtime_error("Failed to read " + path.string());
+  }
+  return words;
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                            VkDebugUtilsMessageTypeFlagsEXT,
+                                            const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                            void*) {
+  if (data == nullptr || data->pMessage == nullptr) {
+    return VK_FALSE;
+  }
+  if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+    core::LogError(data->pMessage);
+  } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+    core::LogWarn(data->pMessage);
+  }
+  return VK_FALSE;
+}
+
+VkDebugUtilsMessengerCreateInfoEXT DebugInfo() {
+  VkDebugUtilsMessengerCreateInfoEXT info{};
+  info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+  info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+  info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+  info.pfnUserCallback = DebugCallback;
+  return info;
+}
+
+}  // namespace
+
+// Every Vulkan handle the renderer owns. Destroyed in Shutdown, in reverse
+// order of creation. Null handles are skipped, so a failed Init still cleans up.
+struct detail::Gpu {
+  GLFWwindow* window = nullptr;
+  bool resized = false;
+  bool validation = false;
+
+  VkInstance instance = VK_NULL_HANDLE;
+  VkDebugUtilsMessengerEXT debug = VK_NULL_HANDLE;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  VkQueue graphicsQueue = VK_NULL_HANDLE;
+  VkQueue presentQueue = VK_NULL_HANDLE;
+  QueueFamilies queues{};
+
+  VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+  VkFormat swapFormat = VK_FORMAT_UNDEFINED;
+  VkFormat passFormat = VK_FORMAT_UNDEFINED;
+  VkExtent2D extent{};
+  std::vector<VkImage> images;
+  std::vector<VkImageView> views;
+  std::vector<VkFramebuffer> framebuffers;
+
+  VkRenderPass renderPass = VK_NULL_HANDLE;
+  VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+
+  VkCommandPool commandPool = VK_NULL_HANDLE;
+  std::vector<VkCommandBuffer> commands;
+
+  VkSemaphore imageAvailable[kFramesInFlight]{};
+  VkSemaphore renderFinished[kFramesInFlight]{};
+  VkFence inFlight[kFramesInFlight]{};
+  std::vector<VkFence> imageInFlight;
+  int frame = 0;
+};
+
+namespace {
+
+std::optional<QueueFamilies> FindQueues(VkPhysicalDevice device, VkSurfaceKHR surface) {
+  uint32_t count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+  std::vector<VkQueueFamilyProperties> families(count);
+  vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+
+  std::optional<uint32_t> graphics;
+  std::optional<uint32_t> present;
+  for (uint32_t i = 0; i < count; ++i) {
+    if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) {
+      graphics = i;
+    }
+    VkBool32 canPresent = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &canPresent);
+    if (canPresent == VK_TRUE) {
+      present = i;
+    }
+    if (graphics.has_value() && present.has_value()) {
+      break;
+    }
+  }
+  if (!graphics.has_value() || !present.has_value()) {
+    return std::nullopt;
+  }
+  return QueueFamilies{*graphics, *present};
+}
+
+bool SupportsSwapchain(VkPhysicalDevice device) {
+  uint32_t count = 0;
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> ext(count);
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, ext.data());
+  return HasExtension(ext, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+}
+
+VkSurfaceFormatKHR PickFormat(VkPhysicalDevice device, VkSurfaceKHR surface) {
+  uint32_t count = 0;
+  vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &count, nullptr);
+  if (count == 0) {
+    throw std::runtime_error("The selected GPU reported no swapchain formats");
+  }
+  std::vector<VkSurfaceFormatKHR> formats(count);
+  vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &count, formats.data());
+
+  if (count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
+    return VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+  }
+  for (const auto& format : formats) {
+    if (format.format == VK_FORMAT_B8G8R8A8_SRGB &&
+        format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+      return format;
+    }
+  }
+  return formats[0];
+}
+
+VkExtent2D PickExtent(const VkSurfaceCapabilitiesKHR& caps, GLFWwindow* window) {
+  // A real extent means the surface has already chosen the size (typical on Windows).
+  // uint32 max means we choose, which is what Wayland and some Linux drivers do.
+  if (caps.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
+    return caps.currentExtent;
+  }
+  int width = 0;
+  int height = 0;
+  glfwGetFramebufferSize(window, &width, &height);
+  VkExtent2D extent{};
+  extent.width = std::clamp(static_cast<uint32_t>(width), caps.minImageExtent.width,
+                            caps.maxImageExtent.width);
+  extent.height = std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height,
+                             caps.maxImageExtent.height);
+  return extent;
+}
+
+VkCompositeAlphaFlagBitsKHR PickAlpha(VkCompositeAlphaFlagsKHR supported) {
+  const VkCompositeAlphaFlagBitsKHR order[] = {
+      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+  };
+  for (VkCompositeAlphaFlagBitsKHR bit : order) {
+    if ((supported & bit) != 0) {
+      return bit;
+    }
+  }
+  return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+}
+
+void CreateInstance(detail::Gpu& gpu) {
+  uint32_t layerCount = 0;
+  vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+  std::vector<VkLayerProperties> layers(layerCount);
+  vkEnumerateInstanceLayerProperties(&layerCount, layers.data());
+  const char* validation = "VK_LAYER_KHRONOS_validation";
+  for (const auto& layer : layers) {
+    if (std::strcmp(layer.layerName, validation) == 0) {
+      gpu.validation = true;
+    }
+  }
+  if (!gpu.validation) {
+    core::LogWarn("VK_LAYER_KHRONOS_validation is not installed; running without it");
+  }
+
+  uint32_t glfwCount = 0;
+  const char** glfwExt = glfwGetRequiredInstanceExtensions(&glfwCount);
+  if (glfwExt == nullptr) {
+    throw std::runtime_error(
+        "GLFW could not list Vulkan instance extensions. Is the Vulkan loader installed?");
+  }
+  std::vector<const char*> extensions(glfwExt, glfwExt + glfwCount);
+
+  uint32_t availableCount = 0;
+  vkEnumerateInstanceExtensionProperties(nullptr, &availableCount, nullptr);
+  std::vector<VkExtensionProperties> available(availableCount);
+  vkEnumerateInstanceExtensionProperties(nullptr, &availableCount, available.data());
+
+  if (gpu.validation && HasExtension(available, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+  } else {
+    gpu.validation = false;
+  }
+
+  bool portability = false;
+  if (HasExtension(available, "VK_KHR_portability_enumeration")) {
+    extensions.push_back("VK_KHR_portability_enumeration");
+    portability = true;
+  }
+
+  VkApplicationInfo app{};
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app.pApplicationName = "{{PROJECT_NAME}}";
+  app.pEngineName = "pigeon";
+#if defined(VK_MAKE_API_VERSION)
+  app.applicationVersion = VK_MAKE_API_VERSION(0, 1, 0, 0);
+  app.engineVersion = VK_MAKE_API_VERSION(0, 1, 0, 0);
+#else
+  app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+  app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+#endif
+  app.apiVersion = VK_API_VERSION_1_0;
+
+  VkInstanceCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  info.pApplicationInfo = &app;
+  info.ppEnabledExtensionNames = extensions.data();
+  info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+#if defined(VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR)
+  if (portability) {
+    // Required by MoltenVK. Harmless to set only when the extension exists.
+    info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+  }
+#else
+  (void)portability;
+#endif
+
+  VkDebugUtilsMessengerCreateInfoEXT debugInfo = DebugInfo();
+  const char* layerNames[] = {validation};
+  if (gpu.validation) {
+    info.enabledLayerCount = 1;
+    info.ppEnabledLayerNames = layerNames;
+    info.pNext = &debugInfo;
+  }
+
+  Check(vkCreateInstance(&info, nullptr, &gpu.instance), "vkCreateInstance");
+
+  if (gpu.validation) {
+    auto* createDebug = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(gpu.instance, "vkCreateDebugUtilsMessengerEXT"));
+    if (createDebug != nullptr) {
+      Check(createDebug(gpu.instance, &debugInfo, nullptr, &gpu.debug),
+            "vkCreateDebugUtilsMessengerEXT");
+    }
+  }
+}
+
+void CreateSurface(detail::Gpu& gpu) {
+  Check(glfwCreateWindowSurface(gpu.instance, gpu.window, nullptr, &gpu.surface),
+        "glfwCreateWindowSurface");
+}
+
+void PickDevice(detail::Gpu& gpu) {
+  uint32_t count = 0;
+  vkEnumeratePhysicalDevices(gpu.instance, &count, nullptr);
+  if (count == 0) {
+    throw std::runtime_error("No Vulkan GPU was found");
+  }
+  std::vector<VkPhysicalDevice> devices(count);
+  vkEnumeratePhysicalDevices(gpu.instance, &count, devices.data());
+
+  int bestScore = -1;
+  for (VkPhysicalDevice device : devices) {
+    const auto queues = FindQueues(device, gpu.surface);
+    if (!queues.has_value() || !SupportsSwapchain(device)) {
+      continue;
+    }
+    uint32_t formatCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(device, gpu.surface, &formatCount, nullptr);
+    uint32_t modeCount = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(device, gpu.surface, &modeCount, nullptr);
+    if (formatCount == 0 || modeCount == 0) {
+      continue;
+    }
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(device, &props);
+    int score = 1;
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      score += 1000;
+    } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+      score += 100;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      gpu.physical = device;
+      gpu.queues = *queues;
+    }
+  }
+  if (gpu.physical == VK_NULL_HANDLE) {
+    throw std::runtime_error("No GPU can draw to this window");
+  }
+
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(gpu.physical, &props);
+  core::LogInfo(std::string("Vulkan device: ") + props.deviceName);
+}
+
+void CreateDevice(detail::Gpu& gpu) {
+  const float priority = 1.0f;
+  std::vector<VkDeviceQueueCreateInfo> queueInfos;
+  const std::set<uint32_t> families = {gpu.queues.graphics, gpu.queues.present};
+  for (uint32_t family : families) {
+    VkDeviceQueueCreateInfo queue{};
+    queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue.queueFamilyIndex = family;
+    queue.queueCount = 1;
+    queue.pQueuePriorities = &priority;
+    queueInfos.push_back(queue);
+  }
+
+  uint32_t extCount = 0;
+  vkEnumerateDeviceExtensionProperties(gpu.physical, nullptr, &extCount, nullptr);
+  std::vector<VkExtensionProperties> available(extCount);
+  vkEnumerateDeviceExtensionProperties(gpu.physical, nullptr, &extCount, available.data());
+
+  std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+  // MoltenVK requires this device extension when it is advertised.
+  if (HasExtension(available, "VK_KHR_portability_subset")) {
+    extensions.push_back("VK_KHR_portability_subset");
+  }
+
+  VkPhysicalDeviceFeatures features{};
+  VkDeviceCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  info.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+  info.pQueueCreateInfos = queueInfos.data();
+  info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+  info.ppEnabledExtensionNames = extensions.data();
+  info.pEnabledFeatures = &features;
+  const char* validation = "VK_LAYER_KHRONOS_validation";
+  if (gpu.validation) {
+    info.enabledLayerCount = 1;
+    info.ppEnabledLayerNames = &validation;
+  }
+
+  Check(vkCreateDevice(gpu.physical, &info, nullptr, &gpu.device), "vkCreateDevice");
+  vkGetDeviceQueue(gpu.device, gpu.queues.graphics, 0, &gpu.graphicsQueue);
+  vkGetDeviceQueue(gpu.device, gpu.queues.present, 0, &gpu.presentQueue);
+}
+
+void DestroySwapchain(detail::Gpu& gpu) {
+  for (VkFramebuffer framebuffer : gpu.framebuffers) {
+    vkDestroyFramebuffer(gpu.device, framebuffer, nullptr);
+  }
+  gpu.framebuffers.clear();
+  for (VkImageView view : gpu.views) {
+    vkDestroyImageView(gpu.device, view, nullptr);
+  }
+  gpu.views.clear();
+  if (gpu.swapchain != VK_NULL_HANDLE) {
+    vkDestroySwapchainKHR(gpu.device, gpu.swapchain, nullptr);
+    gpu.swapchain = VK_NULL_HANDLE;
+  }
+  gpu.images.clear();
+  gpu.imageInFlight.clear();
+}
+
+void CreateSwapchain(detail::Gpu& gpu) {
+  VkSurfaceCapabilitiesKHR caps{};
+  vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, gpu.surface, &caps);
+  const VkSurfaceFormatKHR format = PickFormat(gpu.physical, gpu.surface);
+  gpu.swapFormat = format.format;
+  gpu.extent = PickExtent(caps, gpu.window);
+  if (gpu.extent.width == 0 || gpu.extent.height == 0) {
+    throw std::runtime_error("Swapchain extent is zero");
+  }
+
+  uint32_t imageCount = caps.minImageCount + 1;
+  if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
+    imageCount = caps.maxImageCount;
+  }
+
+  VkSwapchainCreateInfoKHR info{};
+  info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+  info.surface = gpu.surface;
+  info.minImageCount = imageCount;
+  info.imageFormat = format.format;
+  info.imageColorSpace = format.colorSpace;
+  info.imageExtent = gpu.extent;
+  info.imageArrayLayers = 1;
+  info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  info.preTransform = caps.currentTransform;
+  info.compositeAlpha = PickAlpha(caps.supportedCompositeAlpha);
+  info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+  info.clipped = VK_TRUE;
+
+  const uint32_t familyIndex[] = {gpu.queues.graphics, gpu.queues.present};
+  if (gpu.queues.graphics != gpu.queues.present) {
+    info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+    info.queueFamilyIndexCount = 2;
+    info.pQueueFamilyIndices = familyIndex;
+  } else {
+    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
+
+  Check(vkCreateSwapchainKHR(gpu.device, &info, nullptr, &gpu.swapchain),
+        "vkCreateSwapchainKHR");
+
+  uint32_t realCount = 0;
+  vkGetSwapchainImagesKHR(gpu.device, gpu.swapchain, &realCount, nullptr);
+  gpu.images.resize(realCount);
+  vkGetSwapchainImagesKHR(gpu.device, gpu.swapchain, &realCount, gpu.images.data());
+  gpu.imageInFlight.assign(realCount, VK_NULL_HANDLE);
+
+  gpu.views.resize(realCount);
+  for (uint32_t i = 0; i < realCount; ++i) {
+    VkImageViewCreateInfo view{};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = gpu.images[i];
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = gpu.swapFormat;
+    view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view.subresourceRange.levelCount = 1;
+    view.subresourceRange.layerCount = 1;
+    Check(vkCreateImageView(gpu.device, &view, nullptr, &gpu.views[i]), "vkCreateImageView");
+  }
+}
+
+VkShaderModule MakeModule(detail::Gpu& gpu, const std::vector<uint32_t>& code) {
+  VkShaderModuleCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  info.codeSize = code.size() * sizeof(uint32_t);
+  info.pCode = code.data();
+  VkShaderModule module = VK_NULL_HANDLE;
+  Check(vkCreateShaderModule(gpu.device, &info, nullptr, &module), "vkCreateShaderModule");
+  return module;
+}
+
+void CreateRenderPass(detail::Gpu& gpu) {
+  VkAttachmentDescription color{};
+  color.format = gpu.swapFormat;
+  color.samples = VK_SAMPLE_COUNT_1_BIT;
+  color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  color.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+  VkAttachmentReference ref{};
+  ref.attachment = 0;
+  ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+  VkSubpassDescription subpass{};
+  subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  subpass.colorAttachmentCount = 1;
+  subpass.pColorAttachments = &ref;
+
+  // The acquire semaphore waits at COLOR_ATTACHMENT_OUTPUT. This dependency
+  // is what makes the layout transition wait for that stage instead of running too early.
+  VkSubpassDependency dependency{};
+  dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+  dependency.dstSubpass = 0;
+  dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+  VkRenderPassCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  info.attachmentCount = 1;
+  info.pAttachments = &color;
+  info.subpassCount = 1;
+  info.pSubpasses = &subpass;
+  info.dependencyCount = 1;
+  info.pDependencies = &dependency;
+  Check(vkCreateRenderPass(gpu.device, &info, nullptr, &gpu.renderPass), "vkCreateRenderPass");
+  gpu.passFormat = gpu.swapFormat;
+}
+
+void CreatePipeline(detail::Gpu& gpu) {
+  const auto vert = ReadSpirv(std::filesystem::path(PIGEON_SHADER_DIR) / "triangle.vert.spv");
+  const auto frag = ReadSpirv(std::filesystem::path(PIGEON_SHADER_DIR) / "triangle.frag.spv");
+  const VkShaderModule vertModule = MakeModule(gpu, vert);
+  const VkShaderModule fragModule = MakeModule(gpu, frag);
+
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = vertModule;
+  stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = fragModule;
+  stages[1].pName = "main";
+
+  // The vertex shader reads gl_VertexIndex, so the pipeline has no vertex buffers.
+  VkPipelineVertexInputStateCreateInfo vertex{};
+  vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+  VkPipelineInputAssemblyStateCreateInfo assembly{};
+  assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+  assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+  VkPipelineViewportStateCreateInfo viewport{};
+  viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+  viewport.viewportCount = 1;
+  viewport.scissorCount = 1;
+
+  VkPipelineRasterizationStateCreateInfo raster{};
+  raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+  raster.polygonMode = VK_POLYGON_MODE_FILL;
+  raster.lineWidth = 1.0f;
+  raster.cullMode = VK_CULL_MODE_NONE;
+  raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+
+  VkPipelineMultisampleStateCreateInfo multisample{};
+  multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+  multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPipelineColorBlendAttachmentState blend{};
+  blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+  VkPipelineColorBlendStateCreateInfo blending{};
+  blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+  blending.attachmentCount = 1;
+  blending.pAttachments = &blend;
+
+  // Viewport and scissor are set when the command buffer is recorded, so a
+  // resize does not require a new pipeline.
+  const VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dynamic{};
+  dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+  dynamic.dynamicStateCount = 2;
+  dynamic.pDynamicStates = dynamicStates;
+
+  VkPipelineLayoutCreateInfo layoutInfo{};
+  layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  Check(vkCreatePipelineLayout(gpu.device, &layoutInfo, nullptr, &gpu.pipelineLayout),
+        "vkCreatePipelineLayout");
+
+  VkGraphicsPipelineCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  info.stageCount = 2;
+  info.pStages = stages;
+  info.pVertexInputState = &vertex;
+  info.pInputAssemblyState = &assembly;
+  info.pViewportState = &viewport;
+  info.pRasterizationState = &raster;
+  info.pMultisampleState = &multisample;
+  info.pColorBlendState = &blending;
+  info.pDynamicState = &dynamic;
+  info.layout = gpu.pipelineLayout;
+  info.renderPass = gpu.renderPass;
+  info.subpass = 0;
+
+  const VkResult created = vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &info,
+                                                     nullptr, &gpu.pipeline);
+  vkDestroyShaderModule(gpu.device, vertModule, nullptr);
+  vkDestroyShaderModule(gpu.device, fragModule, nullptr);
+  Check(created, "vkCreateGraphicsPipelines");
+}
+
+void DestroyPipeline(detail::Gpu& gpu) {
+  if (gpu.pipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(gpu.device, gpu.pipeline, nullptr);
+    gpu.pipeline = VK_NULL_HANDLE;
+  }
+  if (gpu.pipelineLayout != VK_NULL_HANDLE) {
+    vkDestroyPipelineLayout(gpu.device, gpu.pipelineLayout, nullptr);
+    gpu.pipelineLayout = VK_NULL_HANDLE;
+  }
+  if (gpu.renderPass != VK_NULL_HANDLE) {
+    vkDestroyRenderPass(gpu.device, gpu.renderPass, nullptr);
+    gpu.renderPass = VK_NULL_HANDLE;
+  }
+  gpu.passFormat = VK_FORMAT_UNDEFINED;
+}
+
+void EnsurePipeline(detail::Gpu& gpu) {
+  if (gpu.pipeline != VK_NULL_HANDLE && gpu.passFormat == gpu.swapFormat) {
+    return;
+  }
+  DestroyPipeline(gpu);
+  CreateRenderPass(gpu);
+  CreatePipeline(gpu);
+}
+
+void CreateFramebuffers(detail::Gpu& gpu) {
+  gpu.framebuffers.resize(gpu.views.size());
+  for (std::size_t i = 0; i < gpu.views.size(); ++i) {
+    VkFramebufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    info.renderPass = gpu.renderPass;
+    info.attachmentCount = 1;
+    info.pAttachments = &gpu.views[i];
+    info.width = gpu.extent.width;
+    info.height = gpu.extent.height;
+    info.layers = 1;
+    Check(vkCreateFramebuffer(gpu.device, &info, nullptr, &gpu.framebuffers[i]),
+          "vkCreateFramebuffer");
+  }
+}
+
+void RebuildSwapchain(detail::Gpu& gpu) {
+  vkDeviceWaitIdle(gpu.device);
+  DestroySwapchain(gpu);
+  CreateSwapchain(gpu);
+  EnsurePipeline(gpu);
+  CreateFramebuffers(gpu);
+}
+
+void CreateCommands(detail::Gpu& gpu) {
+  VkCommandPoolCreateInfo pool{};
+  pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pool.queueFamilyIndex = gpu.queues.graphics;
+  Check(vkCreateCommandPool(gpu.device, &pool, nullptr, &gpu.commandPool), "vkCreateCommandPool");
+
+  gpu.commands.resize(kFramesInFlight);
+  VkCommandBufferAllocateInfo alloc{};
+  alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  alloc.commandPool = gpu.commandPool;
+  alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc.commandBufferCount = kFramesInFlight;
+  Check(vkAllocateCommandBuffers(gpu.device, &alloc, gpu.commands.data()),
+        "vkAllocateCommandBuffers");
+}
+
+void CreateSync(detail::Gpu& gpu) {
+  VkSemaphoreCreateInfo semaphore{};
+  semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  VkFenceCreateInfo fence{};
+  fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  // Signaled so the first frame does not wait on a fence nobody has submitted.
+  fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  for (int i = 0; i < kFramesInFlight; ++i) {
+    Check(vkCreateSemaphore(gpu.device, &semaphore, nullptr, &gpu.imageAvailable[i]),
+          "vkCreateSemaphore");
+    Check(vkCreateSemaphore(gpu.device, &semaphore, nullptr, &gpu.renderFinished[i]),
+          "vkCreateSemaphore");
+    Check(vkCreateFence(gpu.device, &fence, nullptr, &gpu.inFlight[i]), "vkCreateFence");
+  }
+}
+
+void Record(detail::Gpu& gpu, uint32_t imageIndex) {
+  VkCommandBuffer cmd = gpu.commands[static_cast<std::size_t>(gpu.frame)];
+  Check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+
+  VkCommandBufferBeginInfo begin{};
+  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  Check(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
+
+  VkClearValue clear{};
+  clear.color.float32[0] = 0.12f;
+  clear.color.float32[1] = 0.125f;
+  clear.color.float32[2] = 0.133f;
+  clear.color.float32[3] = 1.0f;
+
+  VkRenderPassBeginInfo pass{};
+  pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  pass.renderPass = gpu.renderPass;
+  pass.framebuffer = gpu.framebuffers[imageIndex];
+  pass.renderArea.extent = gpu.extent;
+  pass.clearValueCount = 1;
+  pass.pClearValues = &clear;
+  vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu.pipeline);
+  VkViewport view{};
+  view.width = static_cast<float>(gpu.extent.width);
+  view.height = static_cast<float>(gpu.extent.height);
+  view.minDepth = 0.0f;
+  view.maxDepth = 1.0f;
+  vkCmdSetViewport(cmd, 0, 1, &view);
+  VkRect2D scissor{};
+  scissor.extent = gpu.extent;
+  vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+  // The triangle. Add further draws here; the render pass is already open.
+  vkCmdDraw(cmd, 3, 1, 0, 0);
+
+  vkCmdEndRenderPass(cmd);
+  Check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+}
+
+}  // namespace
+
+Renderer::Renderer() = default;
+
+Renderer::~Renderer() {
+  Shutdown();
+}
+
+void Renderer::Init(GLFWwindow* window) {
+  gpu_ = std::make_unique<detail::Gpu>();
+  gpu_->window = window;
+  CreateInstance(*gpu_);
+  CreateSurface(*gpu_);
+  PickDevice(*gpu_);
+  CreateDevice(*gpu_);
+  RebuildSwapchain(*gpu_);
+  CreateCommands(*gpu_);
+  CreateSync(*gpu_);
+}
+
+void Renderer::NotifyResized() {
+  if (gpu_ != nullptr) {
+    gpu_->resized = true;
+  }
+}
+
+void Renderer::Draw() {
+  if (gpu_ == nullptr || gpu_->device == VK_NULL_HANDLE) {
+    return;
+  }
+  detail::Gpu& gpu = *gpu_;
+
+  int width = 0;
+  int height = 0;
+  glfwGetFramebufferSize(gpu.window, &width, &height);
+  if (width == 0 || height == 0) {
+    return;
+  }
+  if (gpu.resized) {
+    gpu.resized = false;
+    RebuildSwapchain(gpu);
+  }
+
+  const int frame = gpu.frame;
+  vkWaitForFences(gpu.device, 1, &gpu.inFlight[frame], VK_TRUE, UINT64_MAX);
+
+  uint32_t image = 0;
+  const VkResult acquired = vkAcquireNextImageKHR(
+      gpu.device, gpu.swapchain, UINT64_MAX, gpu.imageAvailable[frame], VK_NULL_HANDLE, &image);
+  if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+    RebuildSwapchain(gpu);
+    return;
+  }
+  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
+    Check(acquired, "vkAcquireNextImageKHR");
+  }
+
+  if (gpu.imageInFlight[image] != VK_NULL_HANDLE) {
+    vkWaitForFences(gpu.device, 1, &gpu.imageInFlight[image], VK_TRUE, UINT64_MAX);
+  }
+  gpu.imageInFlight[image] = gpu.inFlight[frame];
+
+  vkResetFences(gpu.device, 1, &gpu.inFlight[frame]);
+  Record(gpu, image);
+
+  const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkSubmitInfo submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.waitSemaphoreCount = 1;
+  submit.pWaitSemaphores = &gpu.imageAvailable[frame];
+  submit.pWaitDstStageMask = &waitStage;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &gpu.commands[static_cast<std::size_t>(frame)];
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &gpu.renderFinished[frame];
+  Check(vkQueueSubmit(gpu.graphicsQueue, 1, &submit, gpu.inFlight[frame]), "vkQueueSubmit");
+
+  VkPresentInfoKHR present{};
+  present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+  present.waitSemaphoreCount = 1;
+  present.pWaitSemaphores = &gpu.renderFinished[frame];
+  present.swapchainCount = 1;
+  present.pSwapchains = &gpu.swapchain;
+  present.pImageIndices = &image;
+  const VkResult presented = vkQueuePresentKHR(gpu.presentQueue, &present);
+
+  const bool stale = presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR ||
+                     acquired == VK_SUBOPTIMAL_KHR || gpu.resized;
+  if (stale) {
+    gpu.resized = false;
+    RebuildSwapchain(gpu);
+  } else {
+    Check(presented, "vkQueuePresentKHR");
+  }
+
+  gpu.frame = (frame + 1) % kFramesInFlight;
+}
+
+void Renderer::Shutdown() {
+  if (gpu_ == nullptr) {
+    return;
+  }
+  detail::Gpu& gpu = *gpu_;
+  if (gpu.device != VK_NULL_HANDLE) {
+    vkDeviceWaitIdle(gpu.device);
+    DestroySwapchain(gpu);
+    for (int i = 0; i < kFramesInFlight; ++i) {
+      if (gpu.inFlight[i] != VK_NULL_HANDLE) {
+        vkDestroyFence(gpu.device, gpu.inFlight[i], nullptr);
+      }
+      if (gpu.renderFinished[i] != VK_NULL_HANDLE) {
+        vkDestroySemaphore(gpu.device, gpu.renderFinished[i], nullptr);
+      }
+      if (gpu.imageAvailable[i] != VK_NULL_HANDLE) {
+        vkDestroySemaphore(gpu.device, gpu.imageAvailable[i], nullptr);
+      }
+    }
+    if (gpu.commandPool != VK_NULL_HANDLE) {
+      vkDestroyCommandPool(gpu.device, gpu.commandPool, nullptr);
+    }
+    DestroyPipeline(gpu);
+    vkDestroyDevice(gpu.device, nullptr);
+    gpu.device = VK_NULL_HANDLE;
+  }
+  if (gpu.surface != VK_NULL_HANDLE) {
+    vkDestroySurfaceKHR(gpu.instance, gpu.surface, nullptr);
+  }
+  if (gpu.debug != VK_NULL_HANDLE) {
+    auto* destroyDebug = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(gpu.instance, "vkDestroyDebugUtilsMessengerEXT"));
+    if (destroyDebug != nullptr) {
+      destroyDebug(gpu.instance, gpu.debug, nullptr);
+    }
+  }
+  if (gpu.instance != VK_NULL_HANDLE) {
+    vkDestroyInstance(gpu.instance, nullptr);
+  }
+  gpu_.reset();
+}
+
+}  // namespace gfx

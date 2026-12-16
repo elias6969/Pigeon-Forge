@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.20)
+project({{PROJECT_NAME}} LANGUAGES CXX)
+
+include("${CMAKE_SOURCE_DIR}/cmake/ProjectDefaults.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/Warnings.cmake")
+
+find_package(wxWidgets REQUIRED COMPONENTS core base)
+include(${wxWidgets_USE_FILE})
+
+file(GLOB_RECURSE PROJECT_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/*.cpp")
+
+add_executable({{PROJECT_NAME}} ${PROJECT_SOURCES})
+target_include_directories({{PROJECT_NAME}} PRIVATE
+  "${CMAKE_SOURCE_DIR}/include"
+  ${wxWidgets_INCLUDE_DIRS})
+target_compile_definitions({{PROJECT_NAME}} PRIVATE ${wxWidgets_DEFINITIONS})
+target_link_libraries({{PROJECT_NAME}} PRIVATE ${wxWidgets_LIBRARIES})
+pigeon_warnings({{PROJECT_NAME}})

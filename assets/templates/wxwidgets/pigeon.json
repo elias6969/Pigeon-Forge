@@ -1,0 +1,6 @@
+{
+  "name": "wxWidgets",
+  "description": "A native window with a menu and a status bar. Needs the wxWidgets development package on the machine that builds the project.",
+  "order": 20,
+  "folders": ["src", "include", "assets", "scripts"]
+}

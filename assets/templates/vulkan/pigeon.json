@@ -1,0 +1,6 @@
+{
+  "name": "Vulkan",
+  "description": "A GLFW window, a Vulkan device and swapchain, and a colored triangle. The renderer in src/gfx is the piece to grow. Needs the Vulkan loader, headers, and glslc or glslangValidator.",
+  "order": 40,
+  "folders": ["src", "include", "assets", "scripts", "shaders"]
+}

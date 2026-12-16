@@ -1,0 +1,18 @@
+# Run the built {{PROJECT_NAME}} executable.
+param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ProgramArgs)
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$name = "{{PROJECT_NAME}}"
+$candidates = @(
+  (Join-Path $root "build\$name.exe"),
+  (Join-Path $root "build\Debug\$name.exe"),
+  (Join-Path $root "build\Release\$name.exe"),
+  (Join-Path $root "build\$name")
+)
+foreach ($bin in $candidates) {
+  if (Test-Path $bin -PathType Leaf) {
+    & $bin @ProgramArgs
+    exit $LASTEXITCODE
+  }
+}
+Write-Error "Could not find $name. Run scripts\build.ps1 first."
